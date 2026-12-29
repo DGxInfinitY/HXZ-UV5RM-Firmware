@@ -39,9 +39,9 @@ mod bus {
 
     pub fn read_mic_adc12() -> u16 {
         unsafe {
-            // Fast sample time on ch 0 (PA0)
+            // 55.5-cycle sample time (0b101) for high-impedance electret mic on PA0
             let spt = read_volatile((ADC + ADC_SPT2) as *const u32);
-            write_volatile((ADC + ADC_SPT2) as *mut u32, (spt & !0x7) | 0b010);
+            write_volatile((ADC + ADC_SPT2) as *mut u32, (spt & !0x7) | 0b101);
             let osq = read_volatile((ADC + ADC_OSQ3) as *const u32);
             write_volatile((ADC + ADC_OSQ3) as *mut u32, osq & !0x1F);
             let c2 = read_volatile((ADC + ADC_CTRL2) as *const u32);
@@ -166,7 +166,6 @@ const VALUE_X: i16 = 96;
 // BK4819 / BK4829 registers
 const R_RXAGC1: u8 = 0x13;
 const R_FILTER: u8 = 0x2B;
-const R_STATE: u8 = 0x30;
 const R_PA: u8 = 0x36;
 const R_DEV: u8 = 0x40;
 const R_BW: u8 = 0x43;
@@ -176,7 +175,6 @@ const R_NOISE: u8 = 0x65;
 const R_AF_AMP: u8 = 0x6F;
 const R_AGC_MODE: u8 = 0x7E;
 
-const STATE_TX_CARRIER: u16 = 0xC1FA; // TX on, MICIN off (envelope via REG_36)
 const AGC_INDEX_BY_RANK: [u16; 8] = [3, 2, 1, 0, 7, 6, 5, 4];
 
 const STEPS_HZ: [u32; 7] = [10, 100, 500, 1_000, 5_000, 12_500, 25_000];
@@ -328,6 +326,8 @@ struct State {
     noise: u16,
     glitch: u16,
     af_amp: u16,
+    mic_raw: u16,
+    mic_p2p: u16,
     meter_timer: u32,
     save_banner: u32,
     tx_active: bool,
@@ -356,6 +356,8 @@ static mut STATE: State = State {
     noise: 0,
     glitch: 0,
     af_amp: 0,
+    mic_raw: 0,
+    mic_p2p: 0,
     meter_timer: 0,
     save_banner: 0,
     tx_active: false,
@@ -523,13 +525,13 @@ fn run_experimental_tx(api: &Api) {
     }
     s.tx_active = true;
     let gain_lo = bus::read(R_PA) & 0x00FF;
-    // Pure carrier envelope path: disable FM deviation and internal MICIN
+    // Zero FM deviation (pure AM carrier) while keeping MICIN bias/path active (STATE_TX_ON)
     bus::write(R_DEV, 0x0000);
-    bus::write(R_STATE, STATE_TX_CARRIER);
 
     let carrier = s.cfg.carrier as i32;
     let swing = (carrier * s.cfg.depth as i32) / 100;
     let mut dc_avg: i32 = bus::read_mic_adc12() as i32;
+    let mut peak_ac: i32 = 32;
     let mut phase: usize = 0;
 
     // Tight envelope loop while PTT is held (exits immediately on release)
@@ -542,19 +544,26 @@ fn run_experimental_tx(api: &Api) {
                 carrier + (v * swing) / 127
             }
             2 => {
-                // AM MIC: AC-coupled PA0 ADC modulating PA bias around carrier
+                // AM MIC: AC-coupled PA0 ADC with auto-gain peak tracker
                 let raw = bus::read_mic_adc12() as i32;
                 dc_avg = (dc_avg * 63 + raw) >> 6;
-                let ac = (raw - dc_avg).clamp(-512, 512);
-                carrier + (ac * swing) / 512
+                let ac = raw - dc_avg;
+                let mag = ac.abs();
+                if mag > peak_ac { peak_ac = mag.min(1024); }
+                else if (phase & 0xFF) == 0 && peak_ac > 24 { peak_ac -= 1; }
+                phase = phase.wrapping_add(1);
+                carrier + (ac.clamp(-peak_ac, peak_ac) * swing) / peak_ac
             }
             _ => {
-                // DSB EXP: low resting carrier + rectified mic envelope
+                // DSB EXP: low resting carrier + auto-gained rectified mic envelope
                 let raw = bus::read_mic_adc12() as i32;
                 dc_avg = (dc_avg * 63 + raw) >> 6;
-                let env = (raw - dc_avg).abs().min(512);
+                let env = (raw - dc_avg).abs();
+                if env > peak_ac { peak_ac = env.min(1024); }
+                else if (phase & 0xFF) == 0 && peak_ac > 24 { peak_ac -= 1; }
+                phase = phase.wrapping_add(1);
                 let floor = (carrier / 4).max(16);
-                floor + (env * (carrier + swing - floor)) / 512
+                floor + (env.min(peak_ac) * (carrier + swing - floor)) / peak_ac
             }
         };
         let clamped = apc.clamp(0, 220) as u16;
@@ -593,6 +602,22 @@ fn tick(api: &Api, dt_100us: u32) -> AppResult {
         let n = bus::read(R_NOISE) & 0x007F;
         let g = bus::read(R_GLITCH) & 0x00FF;
         let af = bus::read(R_AF_AMP) & 0x007F;
+        if s.exp_tx != 0 {
+            let mut mn = 4095u16;
+            let mut mx = 0u16;
+            for _ in 0..32 {
+                let v = bus::read_mic_adc12();
+                if v < mn { mn = v; }
+                if v > mx { mx = v; }
+                bus::delay_us(60);
+            }
+            let p2p = mx.saturating_sub(mn);
+            if mx.abs_diff(s.mic_raw) >= 4 || p2p.abs_diff(s.mic_p2p) >= 4 {
+                s.mic_raw = mx;
+                s.mic_p2p = p2p;
+                s.header_dirty = true;
+            }
+        }
         if r.abs_diff(s.rssi) >= 2 || n.abs_diff(s.noise) >= 2 || g.abs_diff(s.glitch) >= 2 || af.abs_diff(s.af_amp) >= 3 {
             s.rssi = r;
             s.noise = n;
@@ -835,11 +860,16 @@ fn draw(api: &Api) -> AppResult {
         while rb.n < 7 { rb.s(b" "); }
         text(api, 108, 16, &rb.b[..7], AMBER, BLACK, F5);
 
-        // Live Noise / Glitch / AF telemetry strip
+        // Live Noise / Glitch / AF (or MIC PA0 raw & p2p when EXP TX is armed)
         let mut tb = Buf::new();
-        tb.s(b"N:"); tb.u(s.noise as u32);
-        tb.s(b" G:"); tb.u(s.glitch as u32);
-        tb.s(b" AF:"); tb.u(s.af_amp as u32);
+        if s.exp_tx != 0 {
+            tb.s(b"MIC:"); tb.u(s.mic_raw as u32);
+            tb.s(b" P2P:"); tb.u(s.mic_p2p as u32);
+        } else {
+            tb.s(b"N:"); tb.u(s.noise as u32);
+            tb.s(b" G:"); tb.u(s.glitch as u32);
+            tb.s(b" AF:"); tb.u(s.af_amp as u32);
+        }
         while tb.n < 24 { tb.s(b" "); }
         text(api, 4, 28, &tb.b[..24], GRAY, BLACK, F5);
     }
