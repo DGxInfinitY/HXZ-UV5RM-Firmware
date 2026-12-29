@@ -1,0 +1,8 @@
+# Core serial communication (required for flashing, setup, CLI gateway, and hardware dump)
+pyserial>=3.5
+
+# Optional: PyQt6 desktop GUI for HXZ APRS Gateway, Passed-Traffic Map & TCP KISS Server
+PyQt6>=6.5
+
+# Optional: regenerating custom 160x128 RGB565 boot logos via make_hxz_logo.py
+Pillow>=10.0
