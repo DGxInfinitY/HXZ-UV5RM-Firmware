@@ -52,7 +52,7 @@ mod bus {
     }
 
     fn pause() {
-        for _ in 0..32 {
+        for _ in 0..16 {
             unsafe { core::arch::asm!("nop") };
         }
     }
@@ -196,6 +196,13 @@ const EXPTX_NAMES: [&[u8]; 4] = [b"OFF", b"AM 1KHZ", b"AM MIC", b"DSB EXP"];
 
 // 16-sample quarter-offset sine table (-127..+127) for clean 1 kHz AM test tone
 const SINE16: [i16; 16] = [0, 49, 90, 117, 127, 117, 90, 49, 0, -49, -90, -117, -127, -117, -90, -49];
+
+/// Monotonic 15-step BK4819 REG_36[5:0] gain ladder: (padrv_gain[5:3], pa_gain_vreg[2:0])
+/// steps strictly +1 on one stage at a time so there are ZERO wrap-around notches!
+const PA_LADDER: [u16; 15] = [
+    0x00, 0x01, 0x09, 0x0A, 0x12, 0x13, 0x1B, 0x1C,
+    0x24, 0x25, 0x2D, 0x2E, 0x36, 0x37, 0x3F,
+];
 
 const CFG_FLASH_ADDR: u32 = 0x1F_8000;
 const CFG_MAGIC: [u8; 4] = *b"SSB1";
@@ -524,69 +531,73 @@ fn run_experimental_tx(api: &Api) {
         return;
     }
     s.tx_active = true;
-    // Constant linear PA bias in REG_36[15:8]; modulate fast internal RF drive REG_36[5:0]!
-    // (External PACTL pin [15:8] is RC-filtered for DC power control, whereas [5:0]
-    //  padrv_gain + pa_gain_vreg switches RF amplitude directly inside BK4819 silicon.)
+    // Constant linear PA bias in REG_36[15:8]; modulate monotonic 15-step internal
+    // BK4819 RF drive ladder PA_LADDER[0..14] with 1st-order Sigma-Delta dithering!
     let apc_hi = ((s.cfg.carrier as u16).clamp(30, 180)) << 8;
     // Zero FM deviation (pure AM/DSB envelope) while keeping MICIN active
     bus::write(R_DEV, 0x0000);
 
-    let mid_drv: i32 = 32; // Center of 6-bit (0..63) BK4819 internal RF drive
-    let swing: i32 = (31 * s.cfg.depth as i32) / 100;
-    let mut dc_avg: i32 = bus::read_mic_adc12() as i32;
-    let mut peak_ac: i32 = 24;
+    // Fixed-point 8.8 target across PA_LADDER index 0..=14 (center = 7.0 = 1792)
+    let center_fp: i32 = 7 * 256;
+    let swing_fp: i32 = (7 * 256 * s.cfg.depth as i32) / 100;
+    let mut dc_avg: i32 = (bus::read_mic_adc12() as i32) << 8;
+    let mut peak_ac: i32 = 64;
+    let mut sd_err: i32 = 0;
     let mut phase: usize = 0;
     let mut tx_min: u16 = 4095;
     let mut tx_max: u16 = 0;
     let mut samples: u32 = 0;
 
-    // Tight envelope loop while PTT is held (exits immediately on release)
+    // Tight ~22 kHz Sigma-Delta envelope loop while PTT is held
     while bus::ptt_pressed() {
-        let drv: i32 = match s.exp_tx {
+        let target_fp: i32 = match s.exp_tx {
             1 => {
-                // AM 1 kHz synthesized sine envelope (~16 samples/ms = 1 kHz)
+                // AM 1 kHz synthesized sine envelope (16 samples/ms = 1 kHz)
                 let v = SINE16[phase & 15] as i32;
                 phase = phase.wrapping_add(1);
-                mid_drv + (v * swing) / 127
+                center_fp + (v * swing_fp) / 127
             }
             2 => {
-                // AM MIC: AC-coupled PA0 ADC modulating BK4819 internal RF drive [5:0]
+                // AM MIC: AC-coupled PA0 ADC -> monotonic ladder + Sigma-Delta dither
                 let raw = bus::read_mic_adc12();
-                if samples > 160 {
+                if samples > 200 {
                     if raw < tx_min { tx_min = raw; }
                     if raw > tx_max { tx_max = raw; }
                 }
                 let raw_i = raw as i32;
-                dc_avg = (dc_avg * 63 + raw_i) >> 6;
-                let ac = raw_i - dc_avg;
+                dc_avg += ((raw_i << 8) - dc_avg) >> 8;
+                let ac = raw_i - (dc_avg >> 8);
                 let mag = ac.abs();
-                if mag > peak_ac { peak_ac = mag.min(1024); }
-                else if (phase & 0xFF) == 0 && peak_ac > 16 { peak_ac -= 1; }
+                if mag > peak_ac { peak_ac = mag.min(512); }
+                else if (phase & 0x1FF) == 0 && peak_ac > 40 { peak_ac -= 1; }
                 phase = phase.wrapping_add(1);
-                mid_drv + (ac.clamp(-peak_ac, peak_ac) * swing) / peak_ac
+                center_fp + (ac.clamp(-peak_ac, peak_ac) * swing_fp) / peak_ac
             }
             _ => {
-                // DSB EXP: low resting RF drive + rectified mic envelope
+                // DSB EXP: low resting carrier + auto-gained rectified mic envelope
                 let raw = bus::read_mic_adc12();
-                if samples > 160 {
+                if samples > 200 {
                     if raw < tx_min { tx_min = raw; }
                     if raw > tx_max { tx_max = raw; }
                 }
                 let raw_i = raw as i32;
-                dc_avg = (dc_avg * 63 + raw_i) >> 6;
-                let env = (raw_i - dc_avg).abs();
-                if env > peak_ac { peak_ac = env.min(1024); }
-                else if (phase & 0xFF) == 0 && peak_ac > 16 { peak_ac -= 1; }
+                dc_avg += ((raw_i << 8) - dc_avg) >> 8;
+                let env = (raw_i - (dc_avg >> 8)).abs();
+                if env > peak_ac { peak_ac = env.min(512); }
+                else if (phase & 0x1FF) == 0 && peak_ac > 40 { peak_ac -= 1; }
                 phase = phase.wrapping_add(1);
-                4 + (env.min(peak_ac) * 59) / peak_ac
+                256 + (env.min(peak_ac) * (13 * 256)) / peak_ac
             }
         };
         samples = samples.wrapping_add(1);
-        let drv6 = drv.clamp(0, 63) as u16;
-        bus::write(R_PA, apc_hi | 0x0080 | drv6);
+        // 1st-order Sigma-Delta noise shaping pushes quantization noise above voice band
+        let acc = target_fp.clamp(0, 14 * 256) + sd_err;
+        let idx = ((acc + 128) >> 8).clamp(0, 14);
+        sd_err = acc - (idx << 8);
+        bus::write(R_PA, apc_hi | 0x0080 | PA_LADDER[idx as usize]);
         if s.exp_tx == 1 {
             // ~62.5 us/sample -> 16 samples = 1.0 ms (1 kHz)
-            bus::delay_us(18);
+            bus::delay_us(34);
         }
     }
 
